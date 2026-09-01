@@ -41,6 +41,18 @@ class Settings(BaseSettings):
         default_factory=lambda: ["localhost", "127.0.0.1", "testserver"]
     )
 
+    # ClamAV malware scanning configuration
+    clamav_enabled: bool = True
+    clamav_host: str = "clamav"
+    clamav_port: int = Field(default=3310, ge=1, le=65535)
+    clamav_connect_timeout: float = Field(default=3.0, ge=0.1, le=60.0)
+    clamav_read_timeout: float = Field(default=10.0, ge=0.5, le=120.0)
+    clamav_total_scan_timeout: float = Field(default=30.0, ge=1.0, le=300.0)
+    max_attachment_bytes: int = Field(
+        default=10 * 1024 * 1024, ge=1024, le=50 * 1024 * 1024
+    )
+    quarantine_attachment_dir: str = "/var/lib/ripweaver-catalogue/quarantine/attachments"
+
     @field_validator("allowed_hosts", mode="before")
     @classmethod
     def split_allowed_hosts(cls, value: object) -> object:

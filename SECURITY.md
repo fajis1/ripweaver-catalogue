@@ -33,6 +33,27 @@ There is a private rejection route and deliberately no approve, promote, vote,
 credit, or publish route for quarantine IDs. Legacy approval routes query the
 historical `submissions` table and therefore cannot resolve a quarantine ID.
 
+## Trouble-ticket attachment quarantine and malware scanning
+
+Requests to `POST /v1/attachments` accept diagnostic logs and trouble-ticket
+attachments under strict multi-layer defense:
+
+1. Requires installation bearer authentication (`require_installation`).
+2. Enforces application-level streaming size limits (default 10 MiB, max 50 MiB).
+3. Pre-scan content inspection rejects executable payloads (PE, ELF, Mach-O, scripts).
+4. Deep archive inspection rejects password-protected/encrypted archives, archive
+   bombs, path traversals, and excessive nesting.
+5. Scans streaming bytes via private ClamAV sidecar using the clamd `INSTREAM` protocol.
+6. Fail-closed architecture: if ClamAV is unavailable, initializing, times out, or
+   returns an error, the upload is rejected immediately (HTTP 503/422).
+7. Infected files or scan failures leave zero files on disk and create no records.
+8. Only clean-scanned files enter the non-executable pending quarantine directory
+   with opaque generated UUID filenames (`<uuid4>.dat`) and `0600` permissions.
+9. Stored in the `attachment_quarantine` table with status `pending` (constraint: only
+   `pending` or `rejected`).
+10. Antivirus-clean status does not publish or approve anything. Quarantined attachments
+    have no route to the published catalogue, lookup engine, or static web assets.
+
 ## Published catalogue
 
 Public lookups may continue to read already-reviewed revisions and historical
