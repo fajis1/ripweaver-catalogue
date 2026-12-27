@@ -40,6 +40,18 @@ This service is a public metadata boundary. Preserve these rules:
 - Schema-v1 legacy moderation remains only for rows already in the historical
   `submissions` table. An ID returned by the public quarantine endpoint must be
   unknown to every legacy approval route.
+- Every public Family Plan submission (`POST /v1/family-plans/submissions`) is
+  untrusted input. It must pass the bounded strict JSON validator (no
+  transcripts, dialogue quotes, paths, media, extra keys, or duplicate JSON
+  keys) and enter only `family_plan_quarantine` with status constrained to
+  `pending` or `rejected` and `publication_eligible: false`. Public Family
+  Plan submissions must never create published `family_plans`, consensus
+  records, or credits.
+- Published Family Plans (`family_plans`, served read-only by
+  `GET /v1/family-plans/by-fingerprint/{disc_fingerprint}`) may only be created
+  or modified through the explicit server-side operator CLI
+  (`python -m ripweaver_catalogue.family_plan_cli`), never through any public or
+  unauthenticated HTTP route.
 - Keep credentials in ignored environment state; never open, print, or commit
   `.env`.
 - Database migrations must be explicit and reviewable. Do not auto-create or
