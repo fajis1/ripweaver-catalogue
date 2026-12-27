@@ -152,11 +152,33 @@ be copied, encrypted, to storage outside the VM and tested with a restore drill.
 - `POST /v1/support/checkout` — disabled-until-configured hosted checkout
 - `POST /v1/payments/stripe/webhook` — signature-verified fulfillment boundary
 - `POST /v1/submissions` — strict authenticated pending-only quarantine ingest
+- `POST /v1/family-plans/submissions` — strict authenticated path-free Family Plan quarantine ingest (`202`, `publication_eligible: false`)
+- `GET /v1/family-plans/by-fingerprint/{disc_fingerprint}` — authenticated lookup of operator-promoted Family Plans (optional `content_hash`, `title_index`, `duration_ms`)
+- `GET /v1/admin/family-plans/quarantine` — private path-free Family Plan quarantine list
+- `POST /v1/admin/family-plans/quarantine/{id}/reject` — reject a quarantined Family Plan
 - `GET /v1/admin/quarantine` — private path-free quarantine summary
 - `POST /v1/admin/quarantine/{id}/reject` — reject; there is no approve action
 - `GET /v1/admin/submissions` — legacy schema-v1 moderation list
 - `POST /v1/admin/submissions/{id}/approve` — publish a legacy revision
 - `POST /v1/admin/submissions/{id}/reject` — reject a legacy proposal
+
+### Family Plan operator CLI
+
+New Family Plan submissions are stored strictly in `family_plan_quarantine`
+(`status IN ('pending', 'rejected')`) and never appear in lookup responses
+until promoted explicitly via the server-side operator CLI:
+
+```bash
+python -m ripweaver_catalogue.family_plan_cli list-quarantine
+python -m ripweaver_catalogue.family_plan_cli inspect <submission_id>
+python -m ripweaver_catalogue.family_plan_cli promote <submission_id> --state confirmed --support 1
+python -m ripweaver_catalogue.family_plan_cli reject <submission_id> --reason invalid_timing
+python -m ripweaver_catalogue.family_plan_cli list-published
+python -m ripweaver_catalogue.family_plan_cli deactivate <plan_id>
+```
+
+After pulling this update on the server, run `alembic upgrade head` (migration
+`0005`) before restarting the API container.
 
 The API is intentionally narrow. It uses pseudonymous installation identity,
 not personal profiles or email accounts. Attachments, media upload, personal

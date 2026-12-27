@@ -323,3 +323,79 @@ class PaymentEvent(Base):
     processed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
     )
+
+
+class QuarantinedFamilyPlan(Base):
+    """Validated public Family Plan input held strictly in pending/rejected state."""
+
+    __tablename__ = "family_plan_quarantine"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'rejected')",
+            name="ck_family_plan_quarantine_status",
+        ),
+        UniqueConstraint(
+            "installation_id",
+            "idempotency_key_sha256",
+            name="uq_family_plan_quarantine_installation_idempotency",
+        ),
+    )
+
+    submission_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    installation_id: Mapped[str] = mapped_column(
+        ForeignKey("installations.installation_id"), nullable=False, index=True
+    )
+    disc_fingerprint: Mapped[str] = mapped_column(
+        String(16), nullable=False, index=True
+    )
+    content_hash: Mapped[str | None] = mapped_column(String(32), index=True)
+    title_index: Mapped[int | None] = mapped_column(Integer)
+    duration_ms: Mapped[int] = mapped_column(Integer, nullable=False)
+    payload_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload_json: Mapped[str] = mapped_column(Text, nullable=False)
+    idempotency_key_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    client_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    validation_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    rejection_code: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class PublishedFamilyPlan(Base):
+    """Explicitly operator-promoted path-free Family Plans for fingerprint lookup."""
+
+    __tablename__ = "family_plans"
+    __table_args__ = (
+        CheckConstraint(
+            "state IN ('confirmed', 'provisional')",
+            name="ck_family_plans_state",
+        ),
+        UniqueConstraint(
+            "disc_fingerprint",
+            "payload_sha256",
+            name="uq_family_plans_fingerprint_payload",
+        ),
+    )
+
+    plan_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    disc_fingerprint: Mapped[str] = mapped_column(
+        String(16), nullable=False, index=True
+    )
+    content_hash: Mapped[str | None] = mapped_column(String(32), index=True)
+    title_index: Mapped[int | None] = mapped_column(Integer)
+    duration_ms: Mapped[int] = mapped_column(Integer, nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="confirmed")
+    independent_support: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    payload_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload_json: Mapped[str] = mapped_column(Text, nullable=False)
+    source_submission_id: Mapped[str | None] = mapped_column(String(36))
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    published_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )

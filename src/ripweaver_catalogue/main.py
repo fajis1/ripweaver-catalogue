@@ -29,6 +29,19 @@ from .auth import bearer_dependency
 from .config import Settings, get_settings
 from .consensus import get_consensus_help
 from .database import build_engine, build_session_factory, session_dependency
+from .family_plans import (
+    FamilyPlanConflictError,
+    FamilyPlanEnvelopeError,
+    FamilyPlanLookupResponse,
+    FamilyPlanNotFoundError,
+    FamilyPlanQuarantineReceipt,
+    FamilyPlanQuarantineSummary,
+    list_quarantined_family_plans,
+    lookup_published_family_plans,
+    parse_family_plan_request,
+    quarantine_family_plan,
+    reject_quarantined_family_plan,
+)
 from .ingest import SubmissionEnvelopeError, parse_submission_request
 from .models import Installation
 from .payments import CheckoutProvider, PaymentProviderError, StripeCheckoutProvider
@@ -85,6 +98,9 @@ class SchemaCapabilities(BaseModel):
     quarantine_publication_enabled: bool = False
     attachments_accepted: bool = False
     media_accepted: bool = False
+    family_plans_supported: bool = True
+    family_plan_schema_version: Literal[1] = 1
+    family_plan_submissions_quarantined: bool = True
 
 
 def create_app(
@@ -336,6 +352,124 @@ def create_app(
         except SubmissionEnvelopeError as exc:
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
         except QuarantineConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @application.post(
+        "/v1/family-plans/submissions",
+        response_model=FamilyPlanQuarantineReceipt,
+        status_code=status.HTTP_202_ACCEPTED,
+    )
+    async def create_family_plan_submission(
+        request: Request,
+        idempotency_key: Annotated[
+            str,
+            Header(
+                alias="Idempotency-Key",
+                min_length=16,
+                max_length=200,
+                pattern=r"^[A-Za-z0-9._:-]+$",
+            ),
+        ],
+        client_version: Annotated[
+            str,
+            Header(
+                alias="X-RipWeaver-Version",
+                min_length=1,
+                max_length=64,
+                pattern=r"^[A-Za-z0-9._+-]+$",
+            ),
+        ],
+        session: SessionDependency,
+        installation: Annotated[Installation, Depends(require_installation)],
+    ) -> FamilyPlanQuarantineReceipt:
+        try:
+            payload = await parse_family_plan_request(request)
+            return quarantine_family_plan(
+                session,
+                payload,
+                installation_id=installation.installation_id,
+                idempotency_key=idempotency_key,
+                client_version=client_version,
+            )
+        except FamilyPlanEnvelopeError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        except FamilyPlanConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @application.get(
+        "/v1/family-plans/by-fingerprint/{disc_fingerprint}",
+        response_model=FamilyPlanLookupResponse,
+    )
+    def get_family_plans_by_fingerprint(
+        disc_fingerprint: str,
+        session: SessionDependency,
+        _installation: Annotated[Installation, Depends(require_installation)],
+        content_hash: Annotated[str | None, Query(max_length=32)] = None,
+        title_index: Annotated[int | None, Query(ge=0, le=9999)] = None,
+        duration_ms: Annotated[int | None, Query(ge=1, le=43_200_000)] = None,
+    ) -> FamilyPlanLookupResponse:
+        if re.fullmatch(r"[0-9a-fA-F]{16}", disc_fingerprint) is None:
+            raise HTTPException(status_code=422, detail="Disc fingerprint is invalid")
+        if (
+            content_hash is not None
+            and re.fullmatch(r"[0-9A-Fa-f]{32}", content_hash) is None
+        ):
+            raise HTTPException(status_code=422, detail="Content hash is invalid")
+        result = lookup_published_family_plans(
+            session,
+            disc_fingerprint,
+            content_hash=content_hash,
+            title_index=title_index,
+            duration_ms=duration_ms,
+        )
+        if result is None:
+            raise HTTPException(
+                status_code=404, detail="No family plans published for this disc"
+            )
+        return result
+
+    @application.get(
+        "/v1/admin/family-plans/quarantine",
+        response_model=tuple[FamilyPlanQuarantineSummary, ...],
+        dependencies=[Depends(require_admin)],
+    )
+    def quarantined_family_plans(
+        session: SessionDependency,
+        submission_status: Annotated[
+            Literal["pending", "rejected"], Query(alias="status")
+        ] = "pending",
+        disc_fingerprint: Annotated[str | None, Query(max_length=16)] = None,
+        limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    ) -> tuple[FamilyPlanQuarantineSummary, ...]:
+        if (
+            disc_fingerprint is not None
+            and re.fullmatch(r"[0-9a-fA-F]{16}", disc_fingerprint) is None
+        ):
+            raise HTTPException(status_code=422, detail="Disc fingerprint is invalid")
+        return list_quarantined_family_plans(
+            session,
+            status=submission_status,
+            disc_fingerprint=disc_fingerprint,
+            limit=limit,
+        )
+
+    @application.post(
+        "/v1/admin/family-plans/quarantine/{submission_id}/reject",
+        response_model=FamilyPlanQuarantineReceipt,
+        dependencies=[Depends(require_admin)],
+    )
+    def reject_family_plan_quarantine(
+        submission_id: str,
+        rejection: RejectionRequest,
+        session: SessionDependency,
+    ) -> FamilyPlanQuarantineReceipt:
+        try:
+            return reject_quarantined_family_plan(
+                session, submission_id, reason_code=rejection.reason_code
+            )
+        except FamilyPlanNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except FamilyPlanConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @application.get(
