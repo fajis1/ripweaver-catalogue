@@ -241,6 +241,24 @@ class QuarantineSummary(QuarantineReceipt):
     reviewed_at: str | None
 
 
+class AttachmentQuarantineReceipt(StrictModel):
+    attachment_id: str
+    ticket_id: str | None = None
+    sanitized_filename: str
+    file_sha256: str
+    size_bytes: int
+    detected_mime_type: str
+    scan_status: str
+    status: Literal["pending", "rejected"]
+    publication_eligible: Literal[False] = False
+
+
+class AttachmentQuarantineSummary(AttachmentQuarantineReceipt):
+    created_at: str
+    reviewed_at: str | None = None
+    rejection_code: str | None = None
+
+
 class DiscRecord(StrictModel):
     schema_version: Literal[1, 2]
     content_hash: str

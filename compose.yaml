@@ -31,6 +31,49 @@ services:
     networks:
       - database
 
+  clamav-updater:
+    image: clamav/clamav:1.4
+    restart: unless-stopped
+    environment:
+      CLAMAV_NO_CLAMD: "true"
+      CLAMAV_NO_FRESHCLAMD: "false"
+      FRESHCLAM_CHECKS: ${CATALOGUE_CLAMAV_FRESHCLAM_CHECKS:-12}
+    volumes:
+      - clamav-db:/var/lib/clamav
+    networks:
+      - clamav-egress
+    healthcheck:
+      test: ["CMD-SHELL", "test -s /var/lib/clamav/main.cvd -o -s /var/lib/clamav/main.cld && test -s /var/lib/clamav/daily.cvd -o -s /var/lib/clamav/daily.cld"]
+      interval: 20s
+      timeout: 10s
+      retries: 15
+      start_period: 60s
+    security_opt:
+      - no-new-privileges:true
+
+  clamav:
+    image: clamav/clamav:1.4
+    restart: unless-stopped
+    environment:
+      CLAMAV_NO_FRESHCLAMD: "true"
+      CLAMAV_NO_CLAMD: "false"
+      CLAMD_CONF_SelfCheck: ${CATALOGUE_CLAMAV_SELFCHECK_SECONDS:-3600}
+    volumes:
+      - clamav-db:/var/lib/clamav:ro
+    depends_on:
+      clamav-updater:
+        condition: service_healthy
+    networks:
+      - scanner
+    healthcheck:
+      test: ["CMD-SHELL", "clamdcheck.sh"]
+      interval: 20s
+      timeout: 10s
+      retries: 15
+      start_period: 60s
+    security_opt:
+      - no-new-privileges:true
+
   api:
     build: .
     restart: unless-stopped
@@ -50,14 +93,24 @@ services:
       CATALOGUE_STRIPE_WEBHOOK_SECRET: ${CATALOGUE_STRIPE_WEBHOOK_SECRET:-}
       CATALOGUE_STRIPE_SUCCESS_URL: ${CATALOGUE_STRIPE_SUCCESS_URL:-https://ripweaver.com/support/success}
       CATALOGUE_STRIPE_CANCEL_URL: ${CATALOGUE_STRIPE_CANCEL_URL:-https://ripweaver.com/support/cancelled}
+      CATALOGUE_CLAMAV_ENABLED: ${CATALOGUE_CLAMAV_ENABLED:-true}
+      CATALOGUE_CLAMAV_HOST: ${CATALOGUE_CLAMAV_HOST:-clamav}
+      CATALOGUE_CLAMAV_PORT: ${CATALOGUE_CLAMAV_PORT:-3310}
+      CATALOGUE_MAX_ATTACHMENT_BYTES: ${CATALOGUE_MAX_ATTACHMENT_BYTES:-10485760}
+      CATALOGUE_QUARANTINE_ATTACHMENT_DIR: ${CATALOGUE_QUARANTINE_ATTACHMENT_DIR:-/var/lib/ripweaver-catalogue/quarantine/attachments}
+    volumes:
+      - quarantine-attachments:/var/lib/ripweaver-catalogue/quarantine/attachments
     expose:
       - "8080"
     depends_on:
       migrate:
         condition: service_completed_successfully
+      clamav:
+        condition: service_healthy
     networks:
       - frontend
       - database
+      - scanner
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health/ready', timeout=3)"]
       interval: 15s
@@ -103,6 +156,11 @@ networks:
   frontend:
   database:
     internal: true
+  scanner:
+    internal: true
+  clamav-egress:
 
 volumes:
   postgres-data:
+  clamav-db:
+  quarantine-attachments:

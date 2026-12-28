@@ -30,6 +30,36 @@ The public protocol advertises schema version 4,
 boundary, not a moderation queue: there is a reject action but no approve or
 publish action.
 
+## Trouble-ticket attachment quarantine and ClamAV scanning
+
+The API provides an isolated endpoint (`POST /v1/attachments`) for diagnostic
+log files and trouble-ticket attachments. Attachments undergo multi-layer
+validation:
+
+1. **Authentication**: Requires a valid installation bearer token.
+2. **Streaming Limits**: Upload size is bounded by
+   `CATALOGUE_MAX_ATTACHMENT_BYTES` (default 10 MiB, max 50 MiB).
+3. **Content Inspection**: Executable binaries (PE, ELF, Mach-O), scripts, and
+   password-protected/encrypted or nested archive bombs are rejected.
+4. **Private Malware Scanning**: Streams bytes directly to a private ClamAV
+   daemon (`clamav`) over the internal-only `scanner` Docker network using the
+   clamd TCP `INSTREAM` protocol.
+5. **Separated Signature Updates**: A separate `clamav-updater` container runs
+   FreshClam only (`CLAMAV_NO_CLAMD=true`) on `clamav-egress` and writes
+   signatures into the shared `clamav-db` volume. `clamav` runs `clamd` only
+   (`CLAMAV_NO_FRESHCLAMD=true`) with `clamav-db` mounted read-only and reloads
+   new signatures automatically via `SelfCheck` (default every 3600 seconds).
+   Scanner engine updates are separate and require pulling a newer
+   `clamav/clamav:1.4` image and recreating the ClamAV containers.
+6. **Fail-Closed Policy**: If ClamAV is unavailable, initializing, times out, or
+   reports an error, the upload is rejected.
+7. **Isolated Quarantine Storage**: Clean files are stored in a non-executable
+   directory (`quarantine-attachments` volume) with opaque UUID names
+   (`<uuid4>.dat`) and `0600` permissions.
+8. **No Path to Publication**: Antivirus-clean attachments are held in
+   `attachment_quarantine` with status `pending`. They are never served via
+   public static routes and cannot influence disc metadata or lookups.
+
 ## Hybrid consensus
 
 The historical consensus engine is piecewise rather than all-or-nothing. It is
@@ -103,22 +133,36 @@ synthetic metadata only.
 
 ## Docker deployment
 
+### Prerequisites
+- Docker Engine 24+ with Docker Compose v2.
+- Minimum 4 GB system RAM recommended (ClamAV requires ~1.5–2.5 GB RAM).
+- Operators do **not** install ClamAV on the host; Docker manages the
+  `clamav-updater` and `clamav` containers automatically.
+
 1. Copy `.env.example` to `.env` and replace every placeholder independently.
-2. Start PostgreSQL and apply migrations:
+2. Start PostgreSQL, FreshClam signature updater, and private ClamAV scanner,
+   then apply migrations (`0005` Family Plans and `0006` attachment quarantine):
 
    ```bash
-   docker compose up -d postgres
+   docker compose pull
+   docker compose up -d postgres clamav-updater clamav
    docker compose run --rm migrate
    docker compose up -d api
    ```
 
-3. Confirm `api` is healthy from inside the Docker network.
+3. Confirm `api`, `clamav-updater`, and `clamav` are healthy from inside the
+   Docker network (`CATALOGUE_CLAMAV_ENABLED` defaults to `true` in
+   `compose.yaml` and `false` in direct Python `Settings` outside Docker).
 4. Add the dedicated Cloudflare tunnel token to `.env`.
 5. Start `cloudflared`:
 
    ```bash
    docker compose up -d cloudflared
    ```
+
+To keep the scanner engine up to date (separate from daily FreshClam signature
+updates), periodically pull the latest `clamav/clamav:1.4` image and recreate
+`clamav-updater` and `clamav`.
 
 The remotely managed tunnel route should send `api.ripweaver.com` to
 `http://api:8080`. Do not create a route to `postgres:5432` and do not add a
@@ -142,7 +186,7 @@ be copied, encrypted, to storage outside the VM and tested with a restore drill.
 ## Initial API
 
 - `GET /health/live` — process health, no database access
-- `GET /health/ready` — database readiness
+- `GET /health/ready` — database and (when enabled) malware scanner readiness
 - `GET /v1/schema` — protocol capabilities
 - `POST /v1/installations/register` — issue a new installation token once
 - `GET /v1/support/policy` — public prices, limits, and best-effort disclosures
@@ -152,11 +196,14 @@ be copied, encrypted, to storage outside the VM and tested with a restore drill.
 - `POST /v1/support/checkout` — disabled-until-configured hosted checkout
 - `POST /v1/payments/stripe/webhook` — signature-verified fulfillment boundary
 - `POST /v1/submissions` — strict authenticated pending-only quarantine ingest
+- `POST /v1/attachments` — authenticated ClamAV-scanned trouble-ticket attachment quarantine
 - `POST /v1/family-plans/submissions` — strict authenticated path-free Family Plan quarantine ingest (`202`, `publication_eligible: false`)
 - `GET /v1/family-plans/by-fingerprint/{disc_fingerprint}` — authenticated lookup of operator-promoted Family Plans (optional `content_hash`, `title_index`, `duration_ms`)
 - `GET /v1/admin/family-plans/quarantine` — private path-free Family Plan quarantine list
 - `POST /v1/admin/family-plans/quarantine/{id}/reject` — reject a quarantined Family Plan
 - `GET /v1/admin/quarantine` — private path-free quarantine summary
+- `GET /v1/admin/quarantine/attachments` — private attachment quarantine summary
+- `POST /v1/admin/quarantine/attachments/{id}/reject` — reject and unlink quarantined attachment
 - `POST /v1/admin/quarantine/{id}/reject` — reject; there is no approve action
 - `GET /v1/admin/submissions` — legacy schema-v1 moderation list
 - `POST /v1/admin/submissions/{id}/approve` — publish a legacy revision
@@ -178,14 +225,24 @@ python -m ripweaver_catalogue.family_plan_cli deactivate <plan_id>
 ```
 
 After pulling this update on the server, run `alembic upgrade head` (migration
-`0005`) before restarting the API container.
+`0005` for Family Plans and migration `0006` for attachment quarantine) before
+restarting the API container.
 
 The API is intentionally narrow. It uses pseudonymous installation identity,
-not personal profiles or email accounts. Attachments, media upload, personal
-profiles, and direct database access are out of scope. Reinstalling without
+not personal profiles or email accounts. Media upload, personal profiles, and
+direct database access are out of scope; trouble-ticket attachments are
+accepted only through the authenticated, ClamAV-scanned `POST /v1/attachments`
+quarantine endpoint when `CATALOGUE_CLAMAV_ENABLED=true`. Reinstalling without
 preserving the local token creates a new identity; this is acceptable because
 manual lookups remain available and the support prompt is not a hard paywall.
 
-## Licensing
+## Licensing & Attributions
 
-Distributed under the MIT License. See `LICENSE` for details.
+- Distributed under the MIT License. See `LICENSE` for details.
+- ClamAV® is open-source antivirus engine software licensed under the GNU General
+  Public License v2 (GPLv2). ClamAV is developed and maintained by Cisco
+  Systems, Inc. For official documentation and license details, see
+  [https://docs.clamav.net/](https://docs.clamav.net/). ClamAV runs as
+  independent container services (`clamav-updater` and `clamav`) and is one
+  defensive layer alongside strict schema validation, authentication, rate
+  limiting, and pending quarantine isolation.

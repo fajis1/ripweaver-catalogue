@@ -1,5 +1,6 @@
 """RipWeaver Catalogue FastAPI composition."""
 
+import io
 import re
 from typing import Annotated, Literal
 
@@ -26,6 +27,14 @@ from .accounts import (
     usage_summary,
 )
 from .auth import bearer_dependency
+from .clamav import (
+    ClamAVAdapter,
+    ContentSecurityError,
+    ScannerHealth,
+    ScanStatus,
+    validate_content_stream_header,
+    validate_zip_archive,
+)
 from .config import Settings, get_settings
 from .consensus import get_consensus_help
 from .database import build_engine, build_session_factory, session_dependency
@@ -48,8 +57,11 @@ from .payments import CheckoutProvider, PaymentProviderError, StripeCheckoutProv
 from .quarantine import (
     QuarantineConflictError,
     QuarantineNotFoundError,
+    list_attachment_quarantine,
     list_quarantine,
+    quarantine_attachment,
     quarantine_submission,
+    reject_quarantined_attachment,
     reject_quarantined_submission,
 )
 from .repository import (
@@ -60,6 +72,8 @@ from .repository import (
     reject_submission,
 )
 from .schemas import (
+    AttachmentQuarantineReceipt,
+    AttachmentQuarantineSummary,
     DiscHelpRecord,
     DiscRecord,
     InstallationReceipt,
@@ -108,6 +122,7 @@ def create_app(
     settings: Settings | None = None,
     engine: Engine | None = None,
     checkout_provider: CheckoutProvider | None = None,
+    clamav_adapter: ClamAVAdapter | None = None,
 ) -> FastAPI:
     selected_settings = settings or get_settings()
     selected_engine = engine or build_engine(selected_settings)
@@ -120,6 +135,15 @@ def create_app(
         selected_checkout_provider = StripeCheckoutProvider(
             secret_key=selected_settings.stripe_secret_key.get_secret_value(),
             webhook_secret=(selected_settings.stripe_webhook_secret.get_secret_value()),
+        )
+    selected_clamav = clamav_adapter
+    if selected_clamav is None and selected_settings.clamav_enabled:
+        selected_clamav = ClamAVAdapter(
+            host=selected_settings.clamav_host,
+            port=selected_settings.clamav_port,
+            connect_timeout=selected_settings.clamav_connect_timeout,
+            read_timeout=selected_settings.clamav_read_timeout,
+            total_scan_timeout=selected_settings.clamav_total_scan_timeout,
         )
 
     def require_installation(
@@ -166,6 +190,16 @@ def create_app(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Database is unavailable",
             ) from exc
+
+        # Path-safe scanner health verification
+        if selected_settings.clamav_enabled and selected_clamav is not None:
+            scanner_status = selected_clamav.check_health()
+            if scanner_status in (ScannerHealth.UNAVAILABLE, ScannerHealth.FAILED):
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Malware scanner is unavailable",
+                )
+
         return {"status": "ready"}
 
     @application.get("/v1/schema", response_model=SchemaCapabilities)
@@ -173,6 +207,7 @@ def create_app(
         return SchemaCapabilities(
             service_version=__version__,
             support_checkout=selected_settings.stripe_is_ready,
+            attachments_accepted=selected_settings.clamav_enabled,
         )
 
     @application.post(
@@ -355,6 +390,142 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @application.post(
+        "/v1/attachments",
+        response_model=AttachmentQuarantineReceipt,
+        status_code=status.HTTP_202_ACCEPTED,
+    )
+    async def create_attachment(
+        request: Request,
+        idempotency_key: Annotated[
+            str,
+            Header(
+                alias="Idempotency-Key",
+                min_length=16,
+                max_length=200,
+                pattern=r"^[A-Za-z0-9._:-]+$",
+            ),
+        ],
+        session: SessionDependency,
+        installation: Annotated[Installation, Depends(require_installation)],
+        ticket_id: Annotated[
+            str | None,
+            Header(
+                alias="X-RipWeaver-Ticket-ID",
+                min_length=1,
+                max_length=64,
+                pattern=r"^[A-Za-z0-9._:-]+$",
+            ),
+        ] = None,
+        filename: Annotated[
+            str | None,
+            Header(alias="X-Attachment-Filename", max_length=255),
+        ] = None,
+    ) -> AttachmentQuarantineReceipt:
+        """Scan an attachment via ClamAV and store clean bytes in pending quarantine."""
+        if not selected_settings.clamav_enabled or selected_clamav is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Malware scanning service is not enabled",
+            )
+
+        # Fail closed if scanner is not healthy
+        scanner_health = selected_clamav.check_health()
+        if scanner_health in (ScannerHealth.UNAVAILABLE, ScannerHealth.FAILED):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Malware scanning service is unavailable",
+            )
+        if scanner_health == ScannerHealth.STARTING:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Malware scanning service is initializing",
+            )
+
+        content_type = (
+            request.headers.get("content-type", "application/octet-stream")
+            .partition(";")[0]
+            .strip()
+        )
+
+        # Stream attachment bytes with size bounds
+        body_chunks: list[bytes] = []
+        total_size = 0
+        async for chunk in request.stream():
+            total_size += len(chunk)
+            if total_size > selected_settings.max_attachment_bytes:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail=(
+                        "Attachment size exceeds maximum limit of "
+                        f"{selected_settings.max_attachment_bytes} bytes"
+                    ),
+                )
+            body_chunks.append(chunk)
+
+        file_bytes = b"".join(body_chunks)
+        if not file_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Attachment payload cannot be empty",
+            )
+
+        # Pre-scan inspection: validate headers and zip structure
+        try:
+            validate_content_stream_header(file_bytes[:256])
+            if file_bytes.startswith(b"PK\x03\x04"):
+                validate_zip_archive(file_bytes)
+        except ContentSecurityError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(exc),
+            ) from exc
+
+        # Scan with ClamAV INSTREAM protocol
+        scan_res = selected_clamav.scan_stream(
+            io.BytesIO(file_bytes),
+            max_bytes=selected_settings.max_attachment_bytes,
+        )
+
+        if scan_res.status == ScanStatus.INFECTED:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Attachment rejected: malware signature detected",
+            )
+        if scan_res.status == ScanStatus.SIZE_LIMIT_EXCEEDED:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="Attachment exceeded scanner size limit",
+            )
+        if scan_res.status == ScanStatus.CONTENT_REJECTED:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=scan_res.error_message or "Content security policy violation",
+            )
+        if not scan_res.is_clean:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Malware scan failed to complete safely",
+            )
+
+        # Store clean file in pending quarantine storage
+        try:
+            return quarantine_attachment(
+                session,
+                installation_id=installation.installation_id,
+                idempotency_key=idempotency_key,
+                file_bytes=file_bytes,
+                original_filename=filename,
+                file_sha256=scan_res.sha256 or "",
+                detected_mime_type=content_type,
+                scan_status=scan_res.status.value,
+                scanner_version=scan_res.scanner_version,
+                ticket_id=ticket_id,
+                storage_dir=selected_settings.quarantine_attachment_dir,
+            )
+        except QuarantineConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @application.post(
         "/v1/family-plans/submissions",
         response_model=FamilyPlanQuarantineReceipt,
         status_code=status.HTTP_202_ACCEPTED,
@@ -485,6 +656,44 @@ def create_app(
         limit: Annotated[int, Query(ge=1, le=500)] = 100,
     ) -> tuple[QuarantineSummary, ...]:
         return list_quarantine(session, status=submission_status, limit=limit)
+
+    @application.get(
+        "/v1/admin/quarantine/attachments",
+        response_model=tuple[AttachmentQuarantineSummary, ...],
+        dependencies=[Depends(require_admin)],
+    )
+    def quarantined_attachments(
+        session: SessionDependency,
+        attachment_status: Annotated[
+            Literal["pending", "rejected"], Query(alias="status")
+        ] = "pending",
+        limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    ) -> tuple[AttachmentQuarantineSummary, ...]:
+        return list_attachment_quarantine(
+            session, status=attachment_status, limit=limit
+        )
+
+    @application.post(
+        "/v1/admin/quarantine/attachments/{attachment_id}/reject",
+        response_model=AttachmentQuarantineReceipt,
+        dependencies=[Depends(require_admin)],
+    )
+    def reject_attachment(
+        attachment_id: str,
+        rejection: RejectionRequest,
+        session: SessionDependency,
+    ) -> AttachmentQuarantineReceipt:
+        try:
+            return reject_quarantined_attachment(
+                session,
+                attachment_id,
+                reason_code=rejection.reason_code,
+                storage_dir=selected_settings.quarantine_attachment_dir,
+            )
+        except QuarantineNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except QuarantineConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @application.post(
         "/v1/admin/quarantine/{submission_id}/reject",

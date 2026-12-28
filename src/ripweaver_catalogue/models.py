@@ -165,6 +165,43 @@ class QuarantinedSubmission(Base):
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class QuarantinedAttachment(Base):
+    """Clean-scanned trouble-ticket attachment held in pending quarantine."""
+
+    __tablename__ = "attachment_quarantine"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'rejected')",
+            name="ck_attachment_quarantine_status",
+        ),
+        UniqueConstraint(
+            "installation_id",
+            "idempotency_key_sha256",
+            name="uq_attachment_installation_idempotency",
+        ),
+    )
+
+    attachment_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    installation_id: Mapped[str] = mapped_column(
+        ForeignKey("installations.installation_id"), nullable=False, index=True
+    )
+    ticket_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    stored_filename: Mapped[str] = mapped_column(String(64), nullable=False)
+    sanitized_filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    file_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    detected_mime_type: Mapped[str] = mapped_column(String(100), nullable=False)
+    scan_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    scanner_version: Mapped[str | None] = mapped_column(String(128))
+    idempotency_key_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    rejection_code: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, index=True
+    )
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class ConsensusAssertion(Base):
     __tablename__ = "consensus_assertions"
     __table_args__ = (

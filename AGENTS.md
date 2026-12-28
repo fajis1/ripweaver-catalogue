@@ -5,7 +5,15 @@ This service is a public metadata boundary. Preserve these rules:
 - PostgreSQL must remain private; never publish or tunnel port 5432.
 - Public responses must not contain absolute paths, media locations, drive
   identities, credentials, private network details, or command environments.
-- Never accept media, screenshots, transcripts, logs, or arbitrary attachments.
+- Never accept media, screenshots, transcripts, logs, or arbitrary attachments
+  through catalogue metadata routes. Trouble-ticket attachments are permitted
+  only through the isolated `POST /v1/attachments` endpoint when
+  `CATALOGUE_CLAMAV_ENABLED=true`, must pass strict pre-scan checks and private
+  ClamAV scanning (fail-closed), and may enter only `attachment_quarantine`
+  with status constrained to `pending` or `rejected` and no publication path.
+- Keep `clamav` (`clamd`) on the internal-only `scanner` Docker network with
+  `clamav-db` mounted read-only; isolate FreshClam outbound signature updates
+  in `clamav-updater` on `clamav-egress`.
 - Public lookup is read-only and returns only legacy reviewed revisions or
   title-level results confirmed by automatic consensus.
 - Lookup charging must count only successful confirmed responses. Retries are
